@@ -180,6 +180,9 @@ apply = {
 }
 ```
 
+Run from inside the results view (for example after a dry run), apply stays in the view: it shows
+the dry-run marks, deletes, then redraws the view, which then lists only the kept file of each set.
+
 #### Override Mode
 
 Opens an input dialog where you can enter custom jdupes arguments for one-time scans.

@@ -4,9 +4,6 @@
 
 local M = {}
 
---- ChaKind::DUMMY from yazi-fs/src/cha/kind.rs (Yazi 26.9.1); marks files for deletion in dry runs
-local DUMMY_KIND = tonumber("1000", 2)
-
 --- Domain of the search URL the results are shown in (search://Duplicates//<cwd>)
 local SEARCH_DOMAIN = "Duplicates"
 
@@ -108,10 +105,11 @@ local function display_dupes(cwd, data, mark, opts)
 		op = fs.op("part", { id = id, url = Url(search), files = {} }),
 	})
 
-	-- Helper function to create Cha object from template
-	local function _cha(_cha, kind)
+	-- Helper function to create Cha object from template. Marked files keep a plain Cha too (the
+	-- marks live in the `marked` state): with the dummy bit set, Yazi showed no image preview
+	local function _cha(_cha)
 		return Cha {
-			kind = kind or 0,
+			kind = 0,
 			mode = _cha.mode,
 			len = _cha.len,
 			dev = _cha.dev,
@@ -126,8 +124,8 @@ local function display_dupes(cwd, data, mark, opts)
 		}
 	end
 
-	-- Build file list from duplicate sets
-	local files = {}
+	-- Build file list from duplicate sets; `marked` holds the URLs the Linemode marker shows
+	local files, marked = {}, {}
 	local sets = data.matchSets
 	for k = 1, #sets do
 		-- jdupes order, or its sets reversed; each set keeps its kept file first
@@ -150,14 +148,10 @@ local function display_dupes(cwd, data, mark, opts)
 				goto continue
 			end
 
-			local file
+			local file = File { url = url, cha = _cha(cha) }
 			-- In mark mode, only mark duplicates (keep first file unmarked)
 			if mark and j > 1 then
-				-- Mark subsequent files for deletion
-				file = File { url = url, cha = _cha(cha, DUMMY_KIND) }
-			else
-				-- First file in set or non-mark mode: display normally
-				file = File { url = url, cha = _cha(cha) }
+				marked[tostring(file.url)] = true
 			end
 
 			table.insert(files, file)
@@ -167,6 +161,8 @@ local function display_dupes(cwd, data, mark, opts)
 		end
 	end
 
+	-- Set before the files arrive, so the first draw already shows the marks
+	set_state("marked", marked)
 	ya.emit("update_files", {
 		op = fs.op("part", { id = id, url = Url(search), files = files }),
 	})
@@ -552,10 +548,14 @@ function M:setup(opts)
 	-- the built-in linemode (size, mtime, ...: order 1000) and left of the padding (order 2000)
 	local mark_blank = string.rep(" ", ui.Line(mark_sign):width())
 	Linemode:children_add(function(self)
-		if not self._file.cha.is_dummy then
-			-- Unmarked file in a dry-run view (nlink = 0, marks shown): blank of the marker's width,
-			-- so the linemode column stays aligned; other views and normal folders get nothing
-			return self._file.cha.nlink == 0 and get_state("view_marked") and " " .. mark_blank or ""
+		-- Only plugin-built files (nlink = 0) in a marked view can carry a mark
+		if self._file.cha.nlink ~= 0 or not get_state("view_marked") then
+			return ""
+		end
+		local marked = get_state("marked")
+		if not (marked and marked[tostring(self._file.url)]) then
+			-- Unmarked file in a marked view: blank of the marker's width, so the column stays aligned
+			return " " .. mark_blank
 		elseif self._file.is_hovered then
 			-- Hovered marker
 			return ui.Line { " ", ui.Span(mark_sign):style(ui.Style():bg("black")) }
@@ -729,12 +729,26 @@ function M:entry(job)
 
 		ya.dbg("Apply confirmed by user")
 
-		-- First, run silent dry-run preview for logging
+		-- Started from the results view: stay in it and show the operation. The dry run below is
+		-- displayed (files to delete marked), and the view is redrawn after the deletion, so the
+		-- deleted files drop out of it. From a normal folder both runs stay silent, as before
+		local in_view = is_dupes_view(get_cwd())
+
+		-- First, run the dry-run preview (saved as JSON with save_op)
 		local dry_conf = create_dry_config(conf)
-		run_dupes("dry", dry_conf, conf.save_op, true) -- no_display = true
+		run_dupes("dry", dry_conf, conf.save_op, not in_view)
 
 		-- Then execute actual deletion
 		run_dupes(profile_name, conf, conf.save_op, true, true) -- no_display, no_json
+
+		if in_view then
+			-- Redraw from the dry run's output: files that no longer exist are skipped, so only the
+			-- kept file of each set remains
+			local last = get_state("last_run")
+			if last then
+				display_dupes(Url(last.root), ya.json_decode(last.stdout), last.mark, { quiet = true })
+			end
+		end
 		return
 	end
 
