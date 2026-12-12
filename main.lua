@@ -1,8 +1,14 @@
 --- Dupes Plugin: jdupes runner for Yazi file manager
---- @since 26.1.22
+--- @since 26.9.1
 --- @description Finds and manages duplicate files using jdupes
 
 local M = {}
+
+--- ChaKind::DUMMY from yazi-fs/src/cha/kind.rs (Yazi 26.9.1); marks files for deletion in dry runs
+local DUMMY_KIND = tonumber("1000", 2)
+
+--- Domain of the search URL the results are shown in (search://Duplicates//<cwd>)
+local SEARCH_DOMAIN = "Duplicates"
 
 -- ============================================================================
 -- STATE MANAGEMENT
@@ -24,15 +30,40 @@ local get_state = ya.sync(function(state, key) return state[key] end)
 --- @return string Current working directory path
 local get_cwd = ya.sync(function() return cx.active.current.cwd end)
 
+--- Snapshot the active tab's id and sort preferences
+--- @return table { tab = string, sort = table } where sort is the args of the `sort` action
+local get_sort_pref = ya.sync(function()
+	local p = cx.active.pref
+	return {
+		tab = tostring(cx.active.id.value),
+		sort = {
+			p.sort_by,
+			reverse = p.sort_reverse,
+			dir_first = p.sort_dir_first,
+			sensitive = p.sort_sensitive,
+			translit = p.sort_translit,
+			fallback = p.sort_fallback,
+		},
+	}
+end)
+
+--- Whether a URL is the plugin's results view (`search://Duplicates//…`, `search://Duplicates:N:N//…`).
+--- Matched on the string form: `url.spec` only exists since Yazi 26.8.
+--- @param url Url
+--- @return boolean
+local function is_dupes_view(url) return tostring(url):find("^search://" .. SEARCH_DOMAIN .. "[:/]") ~= nil end
+
 -- ============================================================================
 -- DISPLAY FUNCTIONS
 -- ============================================================================
 
 --- Display duplicate files in Yazi's file list
---- @param _cwd string Current working directory
+--- @param cwd Url Current working directory
 --- @param data table Parsed JSON data from jdupes output
 --- @param mark boolean If true, shows dry-run preview with deletion markers
-local function display_dupes(cwd, data, mark)
+--- @param opts table|nil { reverse = list the sets last-to-first, quiet = skip the result notification }
+local function display_dupes(cwd, data, mark, opts)
+	opts = opts or {}
 	-- Validate input data structure
 	if not data or not data.matchSets then
 		ya.dbg("Invalid or missing matchSets in JSON data")
@@ -49,16 +80,31 @@ local function display_dupes(cwd, data, mark)
 
 	-- Create unique ID for this file operation
 	local id = ya.id("ft")
-	cwd = cwd:into_search("Duplicates")
+	-- into_search consumes its Url, so convert a copy and keep `cwd` usable
+	local search = Url(cwd):into_search(SEARCH_DOMAIN)
 
-	-- Get mark bit based on yazi version
-	-- from yazi-fs/src/cha/kind.rs
-	local mark_bit = get_state("yazi_version") == "25.5.31" and tonumber("10000", 2) or tonumber("1000", 2)
+	-- Save this tab's sort preferences once; M:setup restores them when the tab leaves the view
+	local snap = get_sort_pref()
+	local saved = get_state("saved_sort") or {}
+	if not saved[snap.tab] then
+		saved[snap.tab] = snap.sort
+		set_state("saved_sort", saved)
+	end
+
+	-- Root the relative jdupes paths are shown against (see the Entity:prefix override)
+	set_state("dupes_root", tostring(cwd))
+	-- Whether this view shows deletion marks (dry run); the Linemode marker pads only then
+	set_state("view_marked", mark and true or false)
 
 	-- Navigate to search view and initialize empty file list
-	ya.emit("cd", { Url(cwd) })
+	ya.emit("cd", { Url(search) })
+	-- Keep the jdupes order: switch the tab to `sort none` now, before the part ops. The `done`
+	-- op below marks the folder Loaded, and Yazi then re-sorts it (mgr:hidden runs first and uses
+	-- the folder's own sorter). Sorters only change on Loaded folders, so an existing view (e.g.
+	-- after `,a`) must get `none` here; a new search folder starts Loading with sorter `none`.
+	ya.emit("sort", { "none" })
 	ya.emit("update_files", {
-		op = fs.op("part", { id = id, url = Url(cwd), files = {} }),
+		op = fs.op("part", { id = id, url = Url(search), files = {} }),
 	})
 
 	-- Helper function to create Cha object from template
@@ -81,14 +127,22 @@ local function display_dupes(cwd, data, mark)
 
 	-- Build file list from duplicate sets
 	local files = {}
-	for i, matchSet in ipairs(data.matchSets) do
+	local sets = data.matchSets
+	for k = 1, #sets do
+		-- jdupes order, or its sets reversed; each set keeps its kept file first
+		local i = opts.reverse and #sets - k + 1 or k
+		local matchSet = sets[i]
 		local dupe_set = string.format("dup-set-%02d", i)
 		ya.dbg(string.format("Processing group: %s", dupe_set))
 
 		-- Process each file in the duplicate set
 		for j, fileObj in ipairs(matchSet.fileList) do
-			local url = Url(fileObj.filePath)
-			local cha = fs.cha(url, true)
+			-- jdupes scans `.` and prints relative paths. Join them onto the search URL, as Yazi's
+			-- own search does: the file then belongs to the view, so a delete or rename in Yazi
+			-- updates the view too. Its metadata comes from the real path.
+			local rel = fileObj.filePath:gsub("^%./", "")
+			local url = Url(search):join(rel)
+			local cha = fs.cha(cwd:join(rel), true)
 
 			if not cha then
 				ya.dbg(string.format("[Dupes] Warning: Could not get file info for %s", url))
@@ -99,7 +153,7 @@ local function display_dupes(cwd, data, mark)
 			-- In mark mode, only mark duplicates (keep first file unmarked)
 			if mark and j > 1 then
 				-- Mark subsequent files for deletion
-				file = File { url = url, cha = _cha(cha, mark_bit) }
+				file = File { url = url, cha = _cha(cha, DUMMY_KIND) }
 			else
 				-- First file in set or non-mark mode: display normally
 				file = File { url = url, cha = _cha(cha) }
@@ -113,22 +167,22 @@ local function display_dupes(cwd, data, mark)
 	end
 
 	ya.emit("update_files", {
-		op = fs.op("part", {
-			id = id,
-			url = Url(cwd),
-			files = files,
-			cha = fs.cha(cwd, true),
-		}),
+		op = fs.op("part", { id = id, url = Url(search), files = files }),
 	})
 
-	-- BUG: Finalizing with 'done' operation breaks file ordering :(
-	-- ya.emit("update_files", {
-	-- 	op = fs.op("done", {
-	-- 		id = id,
-	-- 		url = Url(cwd),
-	-- 		cha = Cha { dummy = dummy_bit, mode = fs.cha(cwd, true).mode },
-	-- 	}),
-	-- })
+	-- Finish loading; the folder's sorter is already `none` (see above), so the order stays
+	local dir_cha = fs.cha(cwd, true)
+	if dir_cha then
+		local ok, op = pcall(fs.op, "done", { id = id, file = File { url = Url(search), cha = dir_cha } })
+		if not ok then -- Yazi < 26.8: `done` takes { id, url, cha }
+			op = fs.op("done", { id = id, url = Url(search), cha = fs.cha(cwd, true) })
+		end
+		ya.emit("update_files", { op = op })
+	end
+
+	if opts.quiet then
+		return
+	end
 
 	-- Show notification with results
 	local mode_text = mark and " (DRY RUN)" or ""
@@ -281,7 +335,8 @@ local function run_dupes(profile_name, conf, save_to_file, no_display, no_json)
 	local final_args = build_command_args(args, no_json)
 
 	-- Execute command
-	local cwd = get_cwd()
+	-- Real directory, also when re-run from inside the results view (a search:// URL)
+	local cwd = Url(tostring(get_cwd().path))
 	local cmd = execute_command(cmdline, final_args)
 
 	-- Handle command results
@@ -298,6 +353,8 @@ local function run_dupes(profile_name, conf, save_to_file, no_display, no_json)
 			if parsed_data then
 				local is_dry_run = (profile_name == "dry")
 				display_dupes(cwd, parsed_data, is_dry_run)
+				-- Cached for the `order` profile, which redraws the view without rescanning
+				set_state("last_run", { stdout = cmd.stdout, mark = is_dry_run, root = tostring(cwd) })
 			else
 				ya.err("Failed to parse JSON output from jdupes")
 				ya.notify {
@@ -419,13 +476,7 @@ function M:setup(opts)
 	set_state("auto_confirm", opts.auto_confirm or false)
 	set_state("cmdline", "jdupes")
 	set_state("shell", "bash")
-	local handle = io.popen("yazi --version 2>&1")
-	local version = handle:read("*a")
-	handle:close()
-	local version_number = version:match("Yazi ([%d%.]+)")
-	set_state("yazi_version", version_number or "unknown")
 
-	ya.dbg("Yazi version: " .. get_state("yazi_version"))
 	ya.dbg("Dupes Plugin Setup: Starting profile processing")
 
 	local t = th.dupes or {}
@@ -463,11 +514,30 @@ function M:setup(opts)
 	local profile_count = count_table(profiles)
 	ya.dbg(string.format("Dupes Plugin Setup: Complete with %d profiles", profile_count))
 
-	-- Register custom linemode to show deletion markers
+	-- Restore a tab's sort preferences (saved by display_dupes) once it leaves the results view
+	ps.sub("cd", function(body)
+		local saved = get_state("saved_sort")
+		local key = tostring(body.tab)
+		if not saved or not saved[key] then
+			return
+		end
+		local tab = cx.active
+		if tostring(tab.id.value) ~= key or is_dupes_view(tab.current.cwd) then
+			return
+		end
+		ya.emit("sort", saved[key])
+		saved[key] = nil
+		set_state("saved_sort", saved)
+	end)
+
+	-- Register custom linemode to show deletion markers. Default order 1500 puts the marker right of
+	-- the built-in linemode (size, mtime, ...: order 1000) and left of the padding (order 2000)
+	local mark_blank = string.rep(" ", ui.Line(mark_sign):width())
 	Linemode:children_add(function(self)
 		if not self._file.cha.is_dummy then
-			-- Normal file: no marker
-			return ""
+			-- Unmarked file in a dry-run view (nlink = 0, marks shown): blank of the marker's width,
+			-- so the linemode column stays aligned; other views and normal folders get nothing
+			return self._file.cha.nlink == 0 and get_state("view_marked") and " " .. mark_blank or ""
 		elseif self._file.is_hovered then
 			-- Hovered marker
 			return ui.Line { " ", ui.Span(mark_sign):style(ui.Style():bg("black")) }
@@ -475,14 +545,18 @@ function M:setup(opts)
 			-- Non-hovered marker
 			return ui.Line({ " ", mark_sign }):style(mark_style)
 		end
-	end, opts.order or 500)
+	end, opts.order or 1500)
 
 	function Entity:prefix()
 		local prefix
-		if get_state("yazi_version") == "25.5.31" then
-			prefix = self._file:prefix() or ""
-		elseif self._file.cha.nlink == 0 then
-			prefix = tostring(self._file.url):match("^(.*)/[^/]+$") or ""
+		if self._file.cha.nlink == 0 then
+			-- Plugin-built file (nlink = 0): show its parent directory, relative to the scan root.
+			-- `url.path` is the real path, also for the search-view URLs the plugin builds.
+			prefix = tostring(self._file.url.path):match("^(.*)/[^/]+$") or ""
+			local root = get_state("dupes_root")
+			if root and (prefix == root or prefix:sub(1, #root + 1) == root .. "/") then
+				prefix = "." .. prefix:sub(#root + 1)
+			end
 		else
 			prefix = self._file:prefix() or ""
 		end
@@ -497,7 +571,7 @@ end
 --- @param job string|table Profile name or job configuration
 function M:entry(job)
 	-- Exit visual mode if active
-	ya.mgr_emit("escape", { visual = true })
+	ya.emit("escape", { visual = true })
 
 	-- Parse profile name from job argument
 	local profile_name = "interactive" -- default profile
@@ -522,7 +596,6 @@ function M:entry(job)
 			title = "Dupes Override - Enter custom args",
 			value = "-j",
 			pos = { "top-center", y = 3, w = 45 },
-			position = { "top-center", y = 3, w = 45 },
 		}
 
 		if ok ~= 1 then
@@ -536,6 +609,29 @@ function M:entry(job)
 			cmdline = get_state("cmdline"),
 			args = p_args,
 		}, get_state("save_op"))
+		return
+	end
+
+	-- ========================================================================
+	-- SPECIAL PROFILE: order
+	-- Puts the results view back in jdupes order after sorting it; `--reverse` lists the sets
+	-- last-to-first. Redraws from the cached last run, no rescan
+	-- ========================================================================
+	if profile_name == "order" then
+		local reverse = type(job) == "table" and type(job.args) == "table" and job.args.reverse == true
+		local last = get_state("last_run")
+		local cwd = get_cwd()
+		if not last or not is_dupes_view(cwd) or tostring(cwd.path) ~= last.root then
+			ya.notify {
+				title = "Dupes Plugin",
+				content = "Not in a duplicates view",
+				level = "warn",
+				timeout = 3,
+			}
+			return
+		end
+
+		display_dupes(Url(last.root), ya.json_decode(last.stdout), last.mark, { reverse = reverse, quiet = true })
 		return
 	end
 
@@ -598,7 +694,6 @@ function M:entry(job)
 			or ya.confirm {
 				pos = { "center", y = -8, w = 36, h = 8 },
 				title = "Confirm Deduplication operation?",
-				content = body,
 				body = body,
 			}
 

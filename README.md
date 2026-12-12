@@ -3,9 +3,11 @@
 Duplicate files plugin for [Yazi](https://github.com/sxyazi/yazi) file manager, leveraging [jdupes](https://codeberg.org/jbruchon/jdupes) for fast and efficient duplicate detection.
 
 > [!NOTE]
-> Yazi v25.5.31+ is required at the moment.
+> Built for Yazi v26.9.1; also tested on v26.8.15 and v26.5.6.
 
-https://github.com/user-attachments/assets/9a0c4fac-0799-40a6-bf9c-f21260144189
+<!-- rumdl-disable-next-line MD034 -->
+<!-- A bare URL is what GitHub embeds as a video player. -->
+<https://github.com/user-attachments/assets/9a0c4fac-0799-40a6-bf9c-f21260144189>
 
 ## Features
 
@@ -18,17 +20,19 @@ https://github.com/user-attachments/assets/9a0c4fac-0799-40a6-bf9c-f21260144189
 
 ## Requirements
 
-- [Yazi](https://github.com/sxyazi/yazi) file manager (v25.5.31+)
+- [Yazi](https://github.com/sxyazi/yazi) file manager (v26.9.1; v26.5.6 or newer works)
 - [jdupes](https://codeberg.org/jbruchon/jdupes) command-line tool
 
 ## Installation
 
 **Using yazi package manager:**
+
 ```sh
 ya pkg add mshnwq/dupes
 ```
 
-**Using nix home-manager (nixpkgs): (recommended)**
+**Using nix home-manager (nixpkgs, recommended):**
+
 ```nix
 { pkgs, ... }: {
   programs.yazi = {
@@ -42,6 +46,7 @@ ya pkg add mshnwq/dupes
 ```
 
 **Using nix home-manager (github):**
+
 ```nix
 { pkgs, ... }: {
   home.packages = with pkgs; [ jdupes ];
@@ -60,6 +65,7 @@ ya pkg add mshnwq/dupes
 ```
 
 **Manual installation:**
+
 ```sh
 git clone https://github.com/mshnwq/dupes.yazi.git ~/.config/yazi/plugins/dupes.yazi
 ```
@@ -67,9 +73,10 @@ git clone https://github.com/mshnwq/dupes.yazi.git ~/.config/yazi/plugins/dupes.
 ## Usage
 
 Configuration in `~/.config/yazi/init.lua`:
+
 ```lua
 th.dupes = th.dupes or {}
--- th.dupes.mark_style = ui.Style():fg("#FFFFFF")
+-- Dry-run deletion mark (defaults: red "X")
 th.dupes.mark_style = ui.Style():fg("blue")
 th.dupes.mark_sign = "X"
 
@@ -97,26 +104,38 @@ require("dupes"):setup {
 ```
 
 Keybindings in `~/.config/yazi/keymap.toml`:
+
 ```toml
-[[manager.prepend_keymap]]
+[[mgr.prepend_keymap]]
 on = ["<A-j>", "i"]
 run = "plugin dupes interactive"
 desc = "Run dupes interactive"
 
-[[manager.prepend_keymap]]
+[[mgr.prepend_keymap]]
 on = ["<A-j>", "o"]
 run = "plugin dupes override"
 desc = "Run dupes override"
 
-[[manager.prepend_keymap]]
+[[mgr.prepend_keymap]]
 on = ["<A-j>", "d"]
 run = "plugin dupes dry"
 desc = "Run dupes dry"
 
-[[manager.prepend_keymap]]
+[[mgr.prepend_keymap]]
 on = ["<A-j>", "a"]
 run = "plugin dupes apply"
 desc = "Run dupes apply"
+
+# Inside the results view: back to jdupes order after sorting (,J lists the sets in reverse)
+[[mgr.prepend_keymap]]
+on = [",", "j"]
+run = "plugin dupes order"
+desc = "Dupes: jdupes order"
+
+[[mgr.prepend_keymap]]
+on = [",", "J"]
+run = "plugin dupes 'order --reverse'"
+desc = "Dupes: jdupes order, sets reversed"
 
 # [[mgr.prepend_keymap]]
 # on = ["<A-J>", "c"]
@@ -127,6 +146,7 @@ desc = "Run dupes apply"
 ### Profiles
 
 #### Interactive Mode
+
 Scans for duplicates and displays them in Yazi. Safe to use - no files are deleted.
 
 ```lua
@@ -134,13 +154,19 @@ interactive = {
 	args = { "-r" },  -- Recursive scan
 }
 ```
+
 #### Dry Run Mode (inherits apply mode)
+
 Shows what **would** be deleted using the same settings as apply mode. Files marked 'X' will be deleted. The first file in each duplicate set is kept.
 
 - Normal files: displayed normally (will be kept)
 - Files marked 'X': will be deleted
 
+The mark (`th.dupes.mark_sign`, styled by `th.dupes.mark_style`) sits right of the linemode value
+(size, mtime, ...: `104.3K X`), and unmarked rows are padded so the column stays aligned.
+
 #### Apply Mode
+
 **DESTRUCTIVE OPERATION** - Permanently deletes duplicate files.
 
 ```lua
@@ -151,10 +177,22 @@ apply = {
 ```
 
 #### Override Mode
+
 Opens an input dialog where you can enter custom jdupes arguments for one-time scans.
 
 **Example inputs:**
+
 - `-r -s` - Recursive, follow symlinks
+
+### Result order
+
+Results always open in jdupes order: each duplicate set together, the kept file first. Any sort key
+works inside the results view; `plugin dupes order` (`,j` above) puts the jdupes order back without
+rescanning, and `plugin dupes 'order --reverse'` (`,J`) lists the sets last-to-first. Your previous
+sort settings come back when you leave the view.
+
+Deleting or renaming a file inside the view (`d`, `D`, `r`) updates the view. On Yazi older than 26.8,
+a file in a subdirectory of the scanned folder stays listed until the view is redrawn (`,j` or a new scan).
 
 ## Configuration Options
 
@@ -164,6 +202,8 @@ Opens an input dialog where you can enter custom jdupes arguments for one-time s
 require("dupes"):setup {
 	save_op = false,        -- Default: don't save results to file
 	auto_confirm = false,   -- Default: prompt before deletion
+	order = 1500,           -- Default: Linemode order of the dry-run mark (right of the
+	                        -- linemode value at 1000; use < 1000 to put it on the left)
 	profiles = {
 		-- Your profiles here
 	},
@@ -194,7 +234,8 @@ See `jdupes --help` for complete flag list.
 
 ## Custom Examples
 
-### Example:  Find duplicates in current directory only
+### Example: Find duplicates in current directory only
+
 ```lua
 shallow = {
 	args = {},  -- No -r flag, current directory only
@@ -206,9 +247,9 @@ shallow = {
 When `save_op = true`, results are saved to:
 
 - **dupes.json** - JSON format
-- **dupes.txt**  - Text format (when destructive)
+- **dupes.txt** - Text format (when destructive)
 
-Files are saved in the current working directory.
+Files are saved in the scanned directory (also when a scan is re-run from inside the results view).
 
 ## License
 
