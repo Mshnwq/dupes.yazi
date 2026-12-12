@@ -152,8 +152,12 @@ Scans for duplicates and displays them in Yazi. Safe to use - no files are delet
 ```lua
 interactive = {
 	args = { "-r" },  -- Recursive scan
+	-- mark = true,   -- Optional: mark files like a dry run does (nothing is deleted)
 }
 ```
+
+With `mark = true` the view shows the same marks as a dry run: the first file of each set is kept,
+the rest are marked. Off by default.
 
 #### Dry Run Mode (inherits apply mode)
 
@@ -202,6 +206,7 @@ a file in a subdirectory of the scanned folder stays listed until the view is re
 require("dupes"):setup {
 	save_op = false,        -- Default: don't save results to file
 	auto_confirm = false,   -- Default: prompt before deletion
+	mark = false,           -- Default: only dry runs show marks; true marks every profile's view
 	order = 1500,           -- Default: Linemode order of the dry-run mark (right of the
 	                        -- linemode value at 1000; use < 1000 to put it on the left)
 	profiles = {
@@ -218,6 +223,7 @@ Each profile can have:
 profile_name = {
 	args = { "-r", "-N" },  -- jdupes command arguments
 	save_op = true,         -- Override global save_op for this profile
+	mark = true,            -- Override global mark: show dry-run marks in this profile's view
 }
 ```
 

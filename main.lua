@@ -60,8 +60,9 @@ local function is_dupes_view(url) return tostring(url):find("^search://" .. SEAR
 --- Display duplicate files in Yazi's file list
 --- @param cwd Url Current working directory
 --- @param data table Parsed JSON data from jdupes output
---- @param mark boolean If true, shows dry-run preview with deletion markers
---- @param opts table|nil { reverse = list the sets last-to-first, quiet = skip the result notification }
+--- @param mark boolean If true, marks every file after the first of each set (dry run, or a profile with `mark`)
+--- @param opts table|nil { reverse = list the sets last-to-first, quiet = skip the result notification,
+---   dry = label the notification as a dry run }
 local function display_dupes(cwd, data, mark, opts)
 	opts = opts or {}
 	-- Validate input data structure
@@ -93,7 +94,7 @@ local function display_dupes(cwd, data, mark, opts)
 
 	-- Root the relative jdupes paths are shown against (see the Entity:prefix override)
 	set_state("dupes_root", tostring(cwd))
-	-- Whether this view shows deletion marks (dry run); the Linemode marker pads only then
+	-- Whether this view shows deletion marks (dry run or `mark`); the Linemode marker pads only then
 	set_state("view_marked", mark and true or false)
 
 	-- Navigate to search view and initialize empty file list
@@ -185,7 +186,7 @@ local function display_dupes(cwd, data, mark, opts)
 	end
 
 	-- Show notification with results
-	local mode_text = mark and " (DRY RUN)" or ""
+	local mode_text = opts.dry and " (DRY RUN)" or ""
 	ya.notify {
 		title = "Dupes Plugin",
 		content = string.format("Found %d files%s", #files, mode_text),
@@ -352,9 +353,11 @@ local function run_dupes(profile_name, conf, save_to_file, no_display, no_json)
 			local parsed_data = ya.json_decode(cmd.stdout)
 			if parsed_data then
 				local is_dry_run = (profile_name == "dry")
-				display_dupes(cwd, parsed_data, is_dry_run)
+				-- Dry runs always mark; other profiles only with `mark = true` (profile or global)
+				local mark = is_dry_run or conf.mark == true
+				display_dupes(cwd, parsed_data, mark, { dry = is_dry_run })
 				-- Cached for the `order` profile, which redraws the view without rescanning
-				set_state("last_run", { stdout = cmd.stdout, mark = is_dry_run, root = tostring(cwd) })
+				set_state("last_run", { stdout = cmd.stdout, mark = mark, root = tostring(cwd) })
 			else
 				ya.err("Failed to parse JSON output from jdupes")
 				ya.notify {
@@ -450,6 +453,17 @@ local function dump_table(tbl, indent)
 	return lines
 end
 
+--- A profile's own value, else the global one (`false` is kept: `a ~= nil and a or b` would drop it)
+--- @param own any Profile value, nil when unset
+--- @param global any Global value
+--- @return any
+local function pick(own, global)
+	if own == nil then
+		return global
+	end
+	return own
+end
+
 --- Count table entries
 --- @param tbl table Table to count
 --- @return number Number of entries
@@ -474,6 +488,8 @@ function M:setup(opts)
 	-- Set global options with defaults
 	set_state("save_op", opts.save_op or false)
 	set_state("auto_confirm", opts.auto_confirm or false)
+	-- Show the dry-run marks in every profile's view (profiles can override it with their own `mark`)
+	set_state("mark", opts.mark or false)
 	set_state("cmdline", "jdupes")
 	set_state("shell", "bash")
 
@@ -495,7 +511,9 @@ function M:setup(opts)
 					cmdline = profile_conf.cmdline or get_state("cmdline"),
 					args = profile_conf.args or {},
 					-- Profile-specific save_op overrides global setting
-					save_op = profile_conf.save_op ~= nil and profile_conf.save_op or get_state("save_op"),
+					save_op = pick(profile_conf.save_op, get_state("save_op")),
+					-- Mark what a dry run would delete (first file of each set kept); display only
+					mark = pick(profile_conf.mark, get_state("mark")),
 				}
 				profiles[profile_name] = profile
 
@@ -608,6 +626,7 @@ function M:entry(job)
 		run_dupes("override", {
 			cmdline = get_state("cmdline"),
 			args = p_args,
+			mark = get_state("mark"),
 		}, get_state("save_op"))
 		return
 	end
